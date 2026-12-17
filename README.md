@@ -1,28 +1,49 @@
 # Factory Control Room
 
-## Task workspace · Ukrainian / English
+## Run your own project
 
-With Git and Node.js 24+ (including npm), run from the project folder:
+The workspace requires an explicit project manifest. It uses [Project Factory Next](https://github.com/koldovsky/project-factory-next/commit/d4a41e2c70db4ed397bd08b2271d56ede7ffb1f2) and separate copies of your source directories. Install Git, Node.js 24+ and npm. The first launch fetches the pinned engine and installs locked dependencies. Review the [engine license](https://github.com/koldovsky/project-factory-next/blob/main/LICENSE) before use.
 
 ~~~sh
 git clone https://github.com/koldovsky/project-factory-dashboard.git
 cd project-factory-dashboard
-node factory.mjs --claude
+node factory.mjs --project=../product/factory.json
 ~~~
 
-Open http://127.0.0.1:4317/ and leave the process running. The launcher fetches the pinned [factory](https://github.com/koldovsky/project-factory-next/commit/d4a41e2c70db4ed397bd08b2271d56ede7ffb1f2), installs its locked dependencies and creates a private local run store under .factory-room/. No dashboard build or extra configuration is required for the workspace. Use a clean isolated environment. Code produced by the agent is evaluated locally. Tool results, file contents and owner replies are sensitive. Do not publish the run store.
+Open http://127.0.0.1:4317/. By default the workspace evaluates existing code without model calls. Add `--claude` for an authenticated Claude Code CLI. This sends project data to the provider. Review every control and command first. Approved tasks start immediately.
 
-Use an authenticated native Claude Code CLI for --claude. Three tasks start immediately. A fourth waits for clarification. Each task may use two maker calls at $0.50 each. Requirements analysis is separate, up to ten calls per batch at $0.30 each. These are CLI limits, not an account-level spending guarantee. Use synthetic data.
+### Project contract
 
-- Open **Tasks → Events** during a run. The queue shows the latest event and elapsed time. Expand a tool call to inspect arguments or results and pause scrolling. Choose **Follow latest** to resume. Approval opens the live maker timeline automatically. Final responses, usage and a JSON export remain available after completion. If using a reverse proxy, disable response buffering for /updates (authenticated Server-Sent Events). Only recorded events are available. Hidden reasoning and system instructions are excluded. **Prompts** shows the factory input.
-- Choose **Review**. Read the current requirement. Reply in the single text field, or paste a replacement specification. The analyst uses recent conversation turns. Review the proposed rule and tests before approving. Only the pending task will run.
-- Repeating the command opens the saved batch. Add --new to create a fresh one. Use --port=4318 for another port. Run one controller per batch.
-- For a no-model rehearsal run node factory.mjs without --claude. It checks prewritten candidates and accepts a supported example such as 0671234567 → +380671234567. It cannot generate agent events.
-- Use npm run test:factory for an integration test in a temporary workspace with no model calls. The first run needs Git and npm access.
+Place factory.json at the common parent of your source and separate PFN controls. Each control contains task.json, profile.json and independent checks. Use the engine's `node bin/factory.mjs init --out ../product/control --profile software-change` to scaffold a control. Set the task ID, intent, requirements, check commands, expected cases and budgets. See the [task schema](https://github.com/koldovsky/project-factory-next/blob/main/schemas/task.schema.json).
 
-### Prompt for Claude Code
+~~~json
+{
+  "version": 1,
+  "name": "Product",
+  "tasks": [
+    {
+      "id": "issue-124",
+      "candidate": "source",
+      "control": "control",
+      "question": "Which compatibility constraints apply?"
+    }
+  ]
+}
+~~~
 
-> In a new directory clone https://github.com/koldovsky/project-factory-dashboard.git and enter the checkout. Verify Git, Node 24+, npm and Claude Code authentication. Run node factory.mjs --claude in the background. Do not implement the tasks yourself. Open http://127.0.0.1:4317/ once ready, report the working directory and leave the server running. Leave the phone task pending for my decision. Do not stop other processes or approve requirements.
+- Each ID matches its control task ID and is unique case-insensitively. Use up to 63 letters, digits, dots, underscores or hyphens beginning with a letter or digit. Supply project-relative directories without symlinks. Run the dashboard outside the source tree. Top-level .git and node_modules are excluded. Use PFN preparation steps for dependencies.
+- **Admission defaults to human review**. Set `approved: true` only for pre-reviewed work. An open question and advance approval are mutually exclusive. Project policy determines admission. The requirements agent interprets replies and may ask follow-up questions. Optional `analysisInstructions` supply domain guidance. Optional `exampleCount` sets a required count of string input and string/null result pairs. Actual checks can use any PFN contract supported by the runner.
+- On approval the workspace appends the rule to the staged intent and writes `decision.json` with `rule` and `tests` pairs before sealing. Only checks explicitly reading that file use the examples. Review coverage separately. Manual mode stores the human reply as the rule with an empty tests array. Previously sealed controls require a reviewed `policyDigest` and advance approval. To revise a sealed task, prepare a new unsealed version.
+- Optional `baseline: true` requires a failing case on the original. Optional `reference` supplies a second candidate for manual comparison. Claude always starts from the original. Two tasks may run concurrently on independent copies. Review and integrate changes separately.
+- **Tasks → Events** shows live tool calls and results. Expanding a record pauses scrolling. **Prompts** shows recorded inputs. **Code changes** compares staged text files. Binary, oversized and selected sensitive filenames are omitted. Preview limits are 256 KB per file and 4 MiB total.
+- Sonnet has a CLI limit of $0.50 per attempt. Task budgets govern retries. Analysis is capped at ten calls per task at $0.30 each. Provider billing and account limits apply separately.
+- Restart with the same arguments to reopen the saved batch. Changed inputs require `--new`, which reruns all approved tasks. Use `--port=4318` to change ports. Storage under .factory-room is separated by manifest path, mode and batch. The terminal prints the directory. Interrupted work stays visible. Check for orphaned processes and verify the PID before removing a stale owner.lock.
+- Run `npm run test:factory` for project integration tests without model calls and `pnpm test` for monitor tests.
+
+### Operating boundary
+
+Use an isolated VM or equivalent worker environment. Controls execute code with OS permissions. Directory separation, hashes and restricted tools alone cannot contain hostile code. Keep secrets and deployment credentials out of reach. Trust only reviewed projects and local accounts. Treat all logs and source previews as sensitive. Never expose the loopback server directly. Archive decisions and evidence separately. Passing checks never grants permission to deploy.
+
 
 Local mode trusts the machine account. Bind only to loopback. Team mode (--team=/absolute/path/access.json) requires an authenticated reverse proxy that replaces X-Factory-User and X-Factory-Key and forwards the loopback Host. Configure origin (external HTTPS origin), secret (random proxy key, 40+ characters) and users (identity mapped to viewer, author or reviewer). Keep secrets inaccessible to executors. Authors propose and reviewers approve. Protect and export decisions.ndjson separately. Isolate the workers before using non-public data.
 
