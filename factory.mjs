@@ -1,5 +1,6 @@
 // Node 24+, Git, npm and pnpm. Run in a dedicated directory.
 // node intent-demo.mjs [--claude] [--new] [--port=4317]
+import {StringDecoder} from 'node:string_decoder'
 import fs from 'node:fs'
 import {join} from 'node:path'
 import {pathToFileURL} from 'node:url'
@@ -32,7 +33,7 @@ function checkout(name,sha,folder=name){
  return dir
 }
 const legacy=join(root,'project-factory-next')
-const p=checkout('project-factory-next','1997527ad8eb088fe9d2e97367d1ffcd40d61845','project-factory-next-1997527')
+const p=checkout('project-factory-next','d4a41e2c70db4ed397bd08b2271d56ede7ffb1f2','project-factory-next-d4a41e2')
 const d=localDashboard?import.meta.dirname:checkout('project-factory-dashboard','f662ac828b4ba6ccf270720e8fc47d4280f951bf')
 if(!fs.existsSync(join(p,'node_modules/ajv')))command(p,'npm','ci','--no-audit','--no-fund')
 
@@ -103,11 +104,14 @@ async function run(row){
   if(baseline.state!=='failed'||!(await inspect('-baseline')).report?.checks?.some(c=>c.cases?.some(t=>t.status==='failed')))throw Error('Baseline did not demonstrate a failed case')
   row.status=real?'CLAUDE':'CHECKING';persist()
   if(!real)fs.writeFileSync(file,'export const solve='+reference(id,answer)+'\n')
-  const result=await cli(...common,'--candidate',candidate,'--agent',mode,'--run-id',id+'-delivery',...(real?['--model','sonnet','--max-budget-usd','0.50','--record-trace']:[]))
+  if(real)beginLive(id,'maker',1)
+  const result=await runFactory({control,candidate,store,policyDigest:row.digest,agent:mode,runId:id+'-delivery',
+   ...(real?{model:'sonnet',maxBudgetUsd:0.50,recordTrace:true,onAgentOutput:(attempt,bytes)=>capture(id,'maker',attempt,bytes)}:{})})
+  finishLive(id)
   row.tests=(await inspect('-delivery')).report?.checks?.[0]?.cases?.filter(t=>t.status==='passed').length
   row.total=tests.length
   row.status=result.state==='passed'?'ACCEPTED':'FAILED'
- }catch(e){row.status='ERROR';console.error(id,e.message)}
+ }catch(e){finishLive(id);row.status='ERROR';console.error(id,e.message)}
  persist()
 }
 const queue=[]
@@ -138,6 +142,41 @@ const schema={type:'object',additionalProperties:false,required:['status','quest
  status:{enum:['ready','clarify'],type:'string'},question:{type:'string'},rule:{type:'string'},
  tests:{type:'array',items:{type:'object',additionalProperties:false,required:['input','expected'],properties:{input:{type:'string'},expected:{type:['string','null']}}}}
 }}
+// SSE carries only change notifications. A reconnect gets the latest snapshot.
+const watchers=new Set(), live=new Map()
+function signal(id){
+ for(const res of watchers){
+  if(res.writableNeedDrain){res.destroy();continue}
+  res.write('data: '+JSON.stringify({id})+'\n\n')
+ }
+}
+function beginLive(id,role,attempt){
+ const item={role,attempt,live:true,at:new Date().toISOString(),model:'sonnet',events:[],phase:'starting'}
+ live.set(id,{item,decoder:new StringDecoder('utf8'),tail:''})
+ signal(id)
+ return live.get(id)
+}
+function capture(id,role,attempt,bytes){
+ const state=live.get(id)?.item.attempt===attempt?live.get(id):beginLive(id,role,attempt)
+ const lines=(state.tail+state.decoder.write(bytes)).split('\n')
+ state.tail=lines.pop()
+ if(!lines.length)return
+ const item=state.item
+ for(const line of lines){
+  const {events,result}=decodeTrace(line)
+  for(const event of events)item.events.push({...event,at:event.at||new Date().toISOString()})
+  item.phase=result?'checking':'working'
+  if(result){item.final=result.structured_output??result.result;item.cost=result.total_cost_usd;item.turns=result.num_turns}
+ }
+ signal(id)
+}
+function finishLive(id){if(live.delete(id))signal(id)}
+function liveSummary(id){
+ const item=live.get(id)?.item
+ if(!item)return null
+ const last=item.events.at(-1)
+ return {at:item.at,phase:item.phase,role:item.role,attempt:item.attempt,count:item.events.length,type:last?.type,name:last?.name||item.events.find(e=>e.type==='call'&&e.id===last?.id)?.name}
+}
 function decodeTrace(raw){
  const events=[]
  let result=null,partial=false,stream=false
@@ -178,6 +217,10 @@ function agentHistory(row){
   const at=run.history.find(s=>s.state==='building'&&s.details.attempt===attempt)?.at
   entries.push(traceRecord(record.stdout||'',{role:'maker',model:run.executionSpec.model,attempt,at,duration:record.durationMs,failed:record.status!=='completed',truncated:record.truncated,error:record.error||record.stderr}))
  }
+ const item=live.get(row.id)?.item
+ if(item&&!(item.role==='maker'&&entries.some(e=>e.role==='maker'&&e.attempt===item.attempt))){
+  entries.push({...item,stream:true,duration:Date.now()-Date.parse(item.at)})
+ }
  return entries
 }
 function conversation(){
@@ -213,7 +256,8 @@ async function interpret(row,values,who){
   const prompt=analysisPrompt(row,input)
   const cwd=join(work,'analysis')
   mkdir(cwd)
-  const result=await runBoundedProcess({command:process.platform==='win32'?'claude.exe':'claude',cwd,stdin:prompt,timeoutMs:90000,
+  beginLive(row.id,'analysis',0)
+  const result=await runBoundedProcess({onStdout:chunk=>capture(row.id,'analysis',0,chunk),command:process.platform==='win32'?'claude.exe':'claude',cwd,stdin:prompt,timeoutMs:90000,
    env:buildAgentEnvironment('claude'),maxOutputBytes:8388608,args:['--print','--output-format','stream-json','--verbose','--input-format','text','--model','sonnet','--restricted','--strict-mcp-config','--tools','','--disable-slash-commands','--no-chrome','--no-session-persistence','--max-budget-usd','0.30','--json-schema',JSON.stringify(schema)]})
   const report=decodeTrace(result.stdout||'').result||{}
   const parsed=report.structured_output
@@ -236,7 +280,7 @@ async function interpret(row,values,who){
   if(proposals.size>=64)proposals.delete(proposals.keys().next().value)
   draft.turn=analyses().length;proposals.set(key,draft)
   return draft
- }finally{inFlight.delete(key)}
+ }finally{finishLive(row.id);inFlight.delete(key)}
 }
 function proposal(row,values){
  if(row.id!==phone||!inputOf(values))return null
@@ -304,7 +348,7 @@ function snapshot(){
  return buildSnapshot({sources:[{name:'Delivery',kind:'next-store',path:store,control}],cacheFile:null}).then(s=>{s.sources[0].path='Delivery';return s})
 }
 const files={'solution.mjs':['candidate','solution.mjs'],'solution.test.mjs':['candidate','solution.test.mjs'],'before.mjs':['before','solution.mjs'],'evaluate.mjs':['control','evaluate.mjs'],'task.json':['control','task.json']}
-const {buildPrompt}=await import(pathToFileURL(join(p,'src/runner.mjs')))
+const {buildPrompt,runFactory}=await import(pathToFileURL(join(p,'src/runner.mjs')))
 const {verifyControl}=await import(pathToFileURL(join(p,'src/control.mjs')))
 const {runtimeDigest}=await import(pathToFileURL(join(p,'src/files.mjs')))
 function promptHistory(row){
@@ -322,7 +366,7 @@ function promptHistory(row){
  if(!fs.existsSync(path))return entries
  try{
   const run=json(path)
-  if(run.policyDigest!==row.digest||![p,legacy].some(dir=>fs.existsSync(dir)&&run.executionSpec.evaluatorDigest===runtimeDigest(fs.realpathSync(dir))))throw Error('Different execution')
+  if(run.policyDigest!==row.digest||![p,legacy,join(root,'project-factory-next-1997527')].some(dir=>fs.existsSync(dir)&&run.executionSpec.evaluatorDigest===runtimeDigest(fs.realpathSync(dir))))throw Error('Different execution')
   const {task,profile,builderBrief}=verifyControl(join(work,row.id,'control'),row.digest)
   for(const step of run.history.filter(s=>s.state==='building')){
    const attempt=step.details.attempt
@@ -381,6 +425,15 @@ function desk(token,agent,who,batchId){
  const state=()=>({ACCEPTED:t('Прийнято','Accepted'),FAILED:t('Відхилено','Failed'),ERROR:t('Помилка','Error'),QUEUED:t('У черзі','Queued'),CHECKING:t('Перевірка','Checking'),BASELINE:t('Початкова перевірка','Baseline'),CLAUDE:t('Виконується','Running'),NEEDS_CLARIFICATION:t('Уточнити вимоги','Needs input'),RETURNED:t('На доопрацюванні','Changes requested'),IN_REVIEW:t('На погодженні','Awaiting approval'),INTERRUPTED:t('Перервано','Interrupted')})
  const pages=()=>({tasks:t('Задачі','Tasks'),monitor:t('Моніторинг','Monitor'),trace:t('Запуски','Runs'),gates:t('Перевірки','Checks'),cost:t('Витрати','Cost'),evidence:t('Докази','Evidence')})
  let items=[],selected,filter='all',last='',serial=0,view='tasks',focused='',tab='',langDraft,lastReview
+ function progress(l){
+  if(!l)return ''
+  const label=l.phase==='checking'?t('Перевірка','Checking'):l.type==='call'?t('Виклик','Call'):l.type==='result'?t('Результат','Result'):l.type==='response'?t('Відповідь','Response'):l.role==='analysis'?t('Аналіз вимог','Analyzing'):l.phase==='starting'?t('Запуск','Starting'):t('Агент працює','Working')
+  return '<span class="live">'+label+(l.name?' · '+esc(l.name):'')+' · '+t('Подій','Events')+' '+l.count+' <time data-start="'+esc(l.at)+'"></time></span>'
+ }
+ function tick(){
+  for(const el of document.querySelectorAll('time[data-start]'))el.textContent=' · '+Math.max(0,Math.floor((Date.now()-Date.parse(el.dataset.start))/1000))+t(' с',' s')
+ }
+ setInterval(tick,1000)
  const pill=r=>'<span class="pill '+(waiting(r)?'wait':r.status==='ACCEPTED'?'ok':['FAILED','INTERRUPTED','ERROR'].includes(r.status)?'fail':'busy')+'">'+esc(state()[r.status]||r.status)+'</span>'
  const trace=r=>r.run?'<a href="#trace/'+encodeURIComponent(r.run.key)+'">'+t('Хід виконання','Run timeline')+' ↗</a>':''
  const money=x=>x==null?'—':'$'+x.toFixed(4)
@@ -428,9 +481,9 @@ function desk(token,agent,who,batchId){
    $('search').ariaLabel=$('search').placeholder
    for(const b of document.querySelectorAll('[data-filter]'))b.classList.toggle('active',filter===b.dataset.filter)
    const shown=items.filter(r=>(filter==='all'||(filter==='pending'?waiting(r):r.status==='ACCEPTED'))&&r.id.includes($('search').value.trim().toLowerCase())).sort((a,b)=>Number(waiting(b))-Number(waiting(a))||String(b.run?.startedAt).localeCompare(String(a.run?.startedAt)))
-   area.innerHTML=table([task,st,t('Тести','Tests'),actor,cost,t('Остання подія','Last event'),''],shown.map(r=>tr(taskButton(r)+'<small>'+(r.run?runLink(r.run):t('Без запуску','No run yet'))+'</small>',pill(r),count(r),esc(r.run?.agent||'—')+(agent?'<br><button class="promptLink" data-id="'+r.id+'" data-action="prompts">'+t('Промпти','Prompts')+'</button> · <button class="promptLink" data-id="'+r.id+'" data-action="activity">'+t('Події','Events')+'</button>':''),money(r.run?.cost?.usd),time(r.run?.endedAt||r.run?.startedAt||r.decisions?.at(-1)?.at),'<button data-id="'+r.id+'" data-action="'+(waiting(r)?'review':r.run?'code':'summary')+'" class="'+(waiting(r)?'primary':'')+'">'+(waiting(r)?t('Розглянути →','Review →'):r.run?t('‹/› Код','‹/› Code'):t('Деталі','Details'))+'</button>')))
+   area.innerHTML=table([task,st,t('Тести','Tests'),actor,cost,t('Остання подія','Last event'),''],shown.map(r=>tr(taskButton(r)+'<small>'+(r.run?runLink(r.run):t('Без запуску','No run yet'))+'</small>',pill(r),count(r),esc(r.run?.agent||'—')+(agent?'<br><button class="promptLink" data-id="'+r.id+'" data-action="prompts">'+t('Промпти','Prompts')+'</button> · <button class="promptLink" data-id="'+r.id+'" data-action="activity">'+t('Події','Events')+'</button>':''),money(r.run?.cost?.usd),r.live?'<button class="promptLink" data-id="'+r.id+'" data-action="activity">'+progress(r.live)+'</button>':time(r.run?.endedAt||r.run?.startedAt||r.decisions?.at(-1)?.at),'<button data-id="'+r.id+'" data-action="'+(waiting(r)?'review':r.run?'code':'summary')+'" class="'+(waiting(r)?'primary':'')+'">'+(waiting(r)?t('Розглянути →','Review →'):r.run?t('‹/› Код','‹/› Code'):t('Деталі','Details'))+'</button>')))
   }else if(view==='monitor'){
-   area.innerHTML='<h3>'+t('Виконання задач','Task activity')+'</h3>'+items.map(r=>'<section class="flow">'+taskButton(r)+pill(r)+'<div class="steps">'+[t('Вимоги','Requirements'),t('Базова перевірка','Baseline'),t('Реалізація','Implementation'),t('Приймання','Acceptance')].map((s,i)=>'<span class="'+(i<[Number(!waiting(r)),r.before&&!r.before.running?2:0,r.run&&!r.run.running?3:0,r.status==='ACCEPTED'?4:0].reduce((x,y)=>Math.max(x,y))?'done':'')+'">'+s+'</span>').join('')+'</div>'+trace(r)+'</section>').join('')
+   area.innerHTML='<h3>'+t('Виконання задач','Task activity')+'</h3>'+items.map(r=>'<section class="flow">'+taskButton(r)+pill(r)+(r.live?'<button class="promptLink" data-id="'+r.id+'" data-action="activity">'+progress(r.live)+'</button>':'')+'<div class="steps">'+[t('Вимоги','Requirements'),t('Базова перевірка','Baseline'),t('Реалізація','Implementation'),t('Приймання','Acceptance')].map((s,i)=>'<span class="'+(i<[Number(!waiting(r)),r.before&&!r.before.running?2:0,r.run&&!r.run.running?3:0,r.status==='ACCEPTED'?4:0].reduce((x,y)=>Math.max(x,y))?'done':'')+'">'+s+'</span>').join('')+'</div>'+trace(r)+'</section>').join('')
   }else if(view==='trace'){
    const chosen=runs.find(r=>r.key===focused||r.id===focused)
    const row=chosen&&items.find(r=>r.id===chosen.title)
@@ -461,16 +514,28 @@ function desk(token,agent,who,batchId){
   if(!res.ok)throw Error(res.status===409?t('Версія змінилася. Відкрийте задачу ще раз.','Revision changed. Reopen the task.'):res.status===403?t('Недостатньо прав','Insufficient permissions'):t('Непідтримуваний приклад або запит. Уточніть правило.','Unsupported example or request. Clarify the rule.'))
   return res.json()
  }
+ let pollId=0
  async function poll(){
+  const version=++pollId
   try{
    const next=await request('/tasks')
+   if(version!==pollId)return
    $('connection').textContent=t('Оновлено ','Updated ')+new Date().toLocaleTimeString(t('uk-UA','en-GB'))
    const key=JSON.stringify(next)
    if(last===key)return
    last=key;items=next;render()
    const fresh=items.find(i=>i.id===selected?.id)
-   if(fresh&&fresh.revision!==selected.revision)openTask(fresh,'summary')
-   else if(fresh)selected=fresh
+   if(fresh&&tab==='activity'){
+    const changed=fresh.revision!==selected.revision||!!fresh.run!==!!selected.run
+    const update=JSON.stringify(fresh.live)!==JSON.stringify(selected.live)||fresh.analysis.length!==selected.analysis.length
+    selected=fresh
+    if(changed){$('status').innerHTML=pill(fresh);tabs(fresh)}
+    if(update||changed)activity(fresh,true)
+   }else if(fresh&&fresh.revision!==selected.revision)openTask(fresh,'summary')
+   else if(fresh){
+    selected=fresh
+    if(tab==='review'&&$('progress'))$('progress').innerHTML=progress(fresh.live)
+   }
   }catch{$('connection').textContent=t('Немає зв’язку · повторюємо запит','Offline · reconnecting')}
  }
  function promptCard(item){
@@ -504,30 +569,60 @@ function desk(token,agent,who,batchId){
   }
   return card
  }
- async function activity(r){
+ let activityId=0,downloadUrl,follow=true
+ function releaseDownload(){if(downloadUrl)URL.revokeObjectURL(downloadUrl);downloadUrl=null}
+ async function activity(r,refresh=false){
+  const version=++activityId
   const gen=serial,body=$('content')
-  body.textContent=t('Читаємо події…','Reading events…')
+  if(!refresh)body.textContent=t('Читаємо події…','Reading events…')
   try{
    const entries=await request('/activity/'+r.id)
-   if(gen!==serial)return
+   if(gen!==serial||version!==activityId)return
+   const top=body.scrollTop
+   const expanded=new Map(Array.from(body.querySelectorAll('details'),d=>[d.dataset.key,d.open]))
+   const focus=document.activeElement?.closest('details')?.dataset.key
+   releaseDownload()
    body.innerHTML=''
-   if(!entries.length)body.textContent=t('Поки немає завершених викликів агента.','No completed agent calls yet.')
+   if(!entries.length)body.textContent=['QUEUED','BASELINE','CLAUDE'].includes(r.status)?state()[r.status]+'…':t('Поки немає завершених викликів агента.','No completed agent calls yet.')
    const pretty=value=>esc(typeof value==='string'?value:JSON.stringify(value,null,2))
-   for(const entry of entries){
+   for(const [index,entry] of entries.entries()){
     const card=document.createElement('section')
     const calls=entry.events.filter(e=>e.type==='call')
-    card.innerHTML='<div class="bar"><b>'+ (entry.role==='maker'?t('Виконавець · спроба ','Maker · attempt ')+entry.attempt:t('Аналіз вимог','Requirements analyst'))+'</b><small>'+esc(entry.model)+' · '+time(entry.at)+' · '+duration(entry.duration)+' · '+money(entry.cost)+'</small></div>'
+    card.innerHTML='<div class="bar"><b>'+ (entry.role==='maker'?t('Виконавець · спроба ','Maker · attempt ')+entry.attempt:t('Аналіз вимог','Requirements analyst'))+'</b><small>'+esc(entry.model)+' · '+time(entry.at)+(entry.live?'':' · '+duration(entry.duration)+' · '+money(entry.cost))+'</small></div>'
+    if(entry.live){
+     const latest=entry.events.at(-1)
+     card.innerHTML+='<div class="watch" role="status">'+progress({...entry,type:latest?.type,name:calls.find(c=>c.id===latest?.id)?.name,count:entry.events.length})+'<button type="button" class="promptLink" id="follow" aria-pressed="'+follow+'">'+(follow?t('Зупинити прокрутку','Pause scrolling'):t('До останньої події ↓','Follow latest ↓'))+'</button></div>'
+    }
     if(!entry.stream)card.innerHTML+='<p class="amber">'+t('Для цієї спроби не записано події інструментів.','Tool events were not recorded for this attempt.')+'</p>'
     else card.innerHTML+='<p>'+t('Викликів інструментів','Tool calls')+' · '+calls.length+'　'+t('Ходів','Turns')+' · '+esc(entry.turns??'—')+'</p>'
     if(entry.partial||entry.failed)card.innerHTML+='<p class="amber">'+t('Неповний або невдалий запуск','Incomplete or failed run')+'</p><pre>'+pretty(entry.error||'')+'</pre>'
-    if(entry.final)card.innerHTML+='<details open><summary>'+t('Фінальна відповідь','Final response')+'</summary><pre>'+pretty(entry.final)+'</pre></details>'
-    for(const e of entry.events){
+    if(entry.final&&!entry.live)card.innerHTML+='<details open><summary>'+t('Фінальна відповідь','Final response')+'</summary><pre>'+pretty(entry.final)+'</pre></details>'
+    for(const [eventIndex,e] of entry.events.entries()){
      const name=calls.find(c=>c.id===e.id)?.name
      const label=e.type==='response'?t('Відповідь','Response'):e.type==='call'?t('Виклик','Call')+' · '+esc(e.name):t('Результат','Result')+' · '+esc(name)+(e.error?' ✕':'')
-     card.innerHTML+='<details><summary>'+time(e.at)+'　'+label+'</summary><small>'+esc(e.id)+'</small><pre>'+pretty(e.text??e.args??e.content)+'</pre></details>'
+     const pending=e.type==='call'&&entry.live&&!entry.events.some(x=>x.type==='result'&&x.id===e.id)
+     card.insertAdjacentHTML('beforeend','<details data-event="'+eventIndex+'"><summary>'+time(e.at)+'　'+label+(pending?' …':'')+'</summary><small>'+esc(e.id)+'</small><pre>'+pretty(e.text??e.args??e.content)+'</pre></details>')
     }
     if(entry.usage)card.innerHTML+='<details><summary>'+t('Використання токенів','Token usage')+'</summary><pre>'+pretty(entry.usage)+'</pre></details>'
-    body.append(card)
+    for(const detail of card.querySelectorAll('details')){
+     const key=index+'-'+(detail.dataset.event??detail.firstChild.textContent)
+     detail.dataset.key=key
+     if(expanded.has(key))detail.open=expanded.get(key)
+    }
+    if(entry.live){
+     body.prepend(card)
+     const button=$('follow')
+     const setFollow=value=>{
+      follow=value
+      button.setAttribute('aria-pressed',String(value))
+      button.textContent=value?t('Зупинити прокрутку','Pause scrolling'):t('До останньої події ↓','Follow latest ↓')
+      if(value)card.querySelector('details[data-event]:last-of-type')?.scrollIntoView({block:'nearest'})
+     }
+     button.onclick=()=>setFollow(!follow)
+     card.addEventListener('click',event=>{if(event.target.closest('summary'))setFollow(false)})
+     card.onwheel=event=>{if(event.deltaY<0)setFollow(false)}
+    }
+    else body.append(card)
    }
    if(entries.length){
     const download=document.createElement('a')
@@ -536,9 +631,15 @@ function desk(token,agent,who,batchId){
     download.href=url
     download.textContent=t('Зберегти події JSON ↓','Download events JSON ↓')
     body.prepend(download)
-    $('drawer').addEventListener('close',()=>URL.revokeObjectURL(url),{once:true})
+    downloadUrl=url
+    if(refresh){
+     body.scrollTop=top
+     for(const d of body.querySelectorAll('details'))if(d.dataset.key===focus)d.firstChild.focus({preventScroll:true})
+    }
+    if(follow&&$('follow'))$('follow').closest('section').querySelector('details[data-event]:last-of-type')?.scrollIntoView({block:'nearest'})
+    tick()
    }
-  }catch(e){if(gen===serial)body.textContent=e.message}
+  }catch(e){if(gen===serial&&version===activityId)body.textContent=e.message}
  }
  async function prompts(r){
   const gen=serial,body=$('content')
@@ -562,13 +663,17 @@ function desk(token,agent,who,batchId){
    }
   }catch(e){if(gen===serial)body.textContent=e.message}
  }
+ function tabs(r){
+  $('tabs').innerHTML=[['summary',t('Деталі','Details')],...(waiting(r)?[['review',t('Рішення','Decision')]]:[]),...(r.run?[['code',t('Зміни коду','Code changes')]]:[]),['prompts',t('Промпти','Prompts')],['activity',t('Відповіді й інструменти','Responses & tools')],['history',t('Історія','History')]].map(([id,title])=>'<button data-tab="'+id+'" class="'+(id===tab?'active':'')+'">'+title+'</button>').join('')
+ }
  function openTask(r,section){
+  releaseDownload();follow=true
   if($('decision')&&selected?.revision===r.revision)langDraft=Object.fromEntries(new FormData($('decision')))
   else if(selected?.revision!==r.revision){langDraft=null;lastReview=null}
   selected=r;serial++;tab=section
   $('title').textContent=r.id
   $('status').innerHTML=pill(r)
-  $('tabs').innerHTML=[['summary',t('Деталі','Details')],...(waiting(r)?[['review',t('Рішення','Decision')]]:[]),...(r.run?[['code',t('Зміни коду','Code changes')]]:[]),['prompts',t('Промпти','Prompts')],['activity',t('Відповіді й інструменти','Responses & tools')],['history',t('Історія','History')]].map(([id,title])=>'<button data-tab="'+id+'" class="'+(id===tab?'active':'')+'">'+title+'</button>').join('')
+  tabs(r)
   if(!$('drawer').open)$('drawer').showModal()
   const body=$('content');body.scrollTop=0;body.innerHTML=''
   if(tab==='activity')return activity(r)
@@ -594,7 +699,7 @@ function desk(token,agent,who,batchId){
    (r.draft?'<section><small>'+t('Автор','Author')+' · '+esc(r.draft.author)+'</small>'+esc(r.draft.text)+'</section>':'')+
    '<form id="decision">'+(viewer||author&&r.draft?'':'<label id="question">'+esc(r.draft?t('Зауваження для повернення','Feedback if requesting changes'):turns.at(-1)?.analyst||t('Для якої країни й у якому форматі зберігати номери?','Which country and storage format should we use?'))+'</label><textarea id="reply" name="text" aria-labelledby="question" maxlength="'+(canEdit?6000:500)+'" placeholder="'+(canEdit?t('Дайте відповідь або вставте вимоги повністю…','Reply or paste the full requirements…'):t('Причина повернення','Reason for returning'))+'"></textarea>')+
    (canEdit?'<small>'+(agent?t('Claude Sonnet · до $0.30 за аналіз · використовуйте вигадані дані','Claude Sonnet · up to $0.30 per analysis · use synthetic data'):t('Офлайн · введіть пару 0671234567 → +380671234567 або 501234567 → +48501234567','Offline · enter 0671234567 → +380671234567 or 501234567 → +48501234567'))+'</small><div class="bar">'+(agent?'<button type="button" id="previewPrompt">'+t('Промпт','Prompt')+'</button>':'')+'<button class="primary" type="button" id="previewBtn">'+(agent?t('Відповісти агенту →','Send response →'):t('Перевірити приклад →','Check example →'))+'</button></div>':'')+
-   '<div id="previewText"></div><div id="preview"></div><p id="err" role="alert"></p>'+
+   '<div id="progress"></div><div id="previewText"></div><div id="preview"></div><p id="err" role="alert"></p>'+
    (viewer||author&&r.draft?'':'<div class="bar">'+(author?'':'<button type="button" id="back">'+t('Повернути на доопрацювання','Request changes')+'</button>')+'<button type="submit" class="primary" hidden disabled id="approve">'+(author?t('Надіслати на погодження','Submit for approval'):t('Погодити й запустити','Approve and run'))+'</button></div>')+'</form>'
   const form=$('decision')
   let hash='',seq=0
@@ -658,7 +763,10 @@ function desk(token,agent,who,batchId){
    for(const field of form.elements)field.disabled=true
    try{
     await request('/decision',payload)
-    if(form.isConnected)$('drawer').close()
+    if(form.isConnected){
+     if(agent&&action==='approve')openTask(r,'activity')
+     else $('drawer').close()
+    }
     await poll()
    }catch(e){if(form.isConnected){$('err').textContent=e.message;for(const field of form.elements)field.disabled=false;$('approve').disabled=!hash}}
   }
@@ -694,7 +802,7 @@ function desk(token,agent,who,batchId){
  }
  $('workspace').onclick=e=>{const b=e.target.closest('[data-id]');if(b)openTask(items.find(r=>r.id===b.dataset.id),b.dataset.action||'summary')}
  $('drawer').onclick=e=>{if(e.target.dataset.tab)openTask(selected,e.target.dataset.tab)}
- $('drawer').onclose=()=>{selected=null;langDraft=null;lastReview=null;serial++}
+ $('drawer').onclose=()=>{releaseDownload();selected=null;langDraft=null;lastReview=null;serial++}
  $('close').onclick=()=>$('drawer').close()
  $('search').oninput=render
  for(const b of document.querySelectorAll('[data-filter]'))b.onclick=()=>{filter=b.dataset.filter;render()}
@@ -706,6 +814,19 @@ function desk(token,agent,who,batchId){
  }
  window.addEventListener('hashchange',route)
  route()
+ if(agent){
+  const stream=new EventSource('/updates')
+  let queued=false
+  stream.onmessage=e=>{
+   const {id}=JSON.parse(e.data)
+   if(!id&&selected&&tab==='activity')activity(selected,true)
+   if(!queued){
+    queued=true
+    setTimeout(()=>{queued=false;poll()},40)
+   }
+  }
+  stream.onerror=()=>{$('connection').textContent=t('Відновлюємо потік подій…','Reconnecting to stream…')}
+ }
  async function loop(){await poll();setTimeout(loop,2000)}
  loop()
 }
@@ -721,7 +842,7 @@ nav{gap:6px;margin-bottom:18px}nav button{background:transparent;border-color:tr
 dialog{width:min(850px,100vw);max-width:100%;margin:0 0 0 auto;height:100dvh;max-height:100dvh;background:#0c131d;border:0;border-left:1px solid #2d3d52;color:inherit;padding:0;overflow:hidden}dialog[open]{display:flex;flex-direction:column}dialog::backdrop{background:#02050aba}dialog>.bar{padding:20px 24px 8px}#close{margin-left:auto}#tabs{padding:0 24px 12px;margin:0;border-bottom:1px solid #253141}#content{overflow:auto;padding:20px 24px;overflow-wrap:anywhere}section{padding:16px;border:1px solid #2d3b4e;border-radius:10px;margin:14px 0;background:#111b28}label{display:block;margin:13px 0}select,textarea{display:block;width:100%;margin-top:6px}textarea{min-height:68px}pre,code{font:14px/1.65 Consolas,monospace;display:block}pre{white-space:pre-wrap;overflow-wrap:anywhere}#files{gap:6px;margin-bottom:16px}#files button{font:13px monospace}#source{background:#080d14;padding:14px 0;overflow:auto;border:1px solid #263347;border-radius:9px;white-space:pre}#source span{display:block;width:max-content;min-width:100%;padding-right:16px}i{user-select:none;color:#788ba2;font-style:normal;margin-right:18px}.add{background:#0d3028;color:#9af3cf}.del{background:#3e1c27;color:#ffadb8}
 @media(max-width:740px){#mode,input{margin-left:0}header{gap:9px}header b{width:100%}th,td{padding:12px 9px}h1{font-size:24px}thead{display:none}tr{display:grid;grid-template-columns:1fr auto;align-items:center;border-bottom:1px solid #2d3b4e}td{border:0;white-space:normal}td:first-child{grid-column:1/-1}td:nth-child(4),td:nth-child(5),td:nth-child(6){display:none}td:last-child{grid-column:1/-1;text-align:left}#content,dialog>.bar,#tabs{padding:12px}input{width:100%}}
 details{border-bottom:1px solid #273341;padding:15px 0;overflow-wrap:anywhere}summary{cursor:pointer;color:#a9dafe}progress{accent-color:#63dfbe;width:100%;height:10px}.event progress{float:right;width:25%}.costbar{display:grid;grid-template-columns:minmax(0,230px) 1fr 85px;align-items:center;gap:12px;overflow-wrap:anywhere}.costbar code{text-align:right}
-.promptLink{border:0;padding:0;color:#98caff;background:transparent;font-size:13px}.promptLink:hover{text-decoration:underline}#content pre{overflow-wrap:anywhere}#previewText section{max-height:330px;overflow:auto}
+.live{display:inline-flex;align-items:center;gap:5px;color:#75f0ce;font-size:13px;font-variant-numeric:tabular-nums}.live:before{content:'';width:7px;height:7px;border-radius:50%;background:currentColor;box-shadow:0 0 10px #40efbf}.watch{display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;gap:10px;position:sticky;top:0;background:#10252a;padding:10px;border-radius:6px;z-index:1;margin:10px 0}.promptLink{border:0;padding:0;color:#98caff;background:transparent;font-size:13px}.promptLink:hover{text-decoration:underline}#content pre{overflow-wrap:anywhere}#previewText section{max-height:330px;overflow:auto}
 #drawer{width:min(890px,100vw)}#drawer>.bar,#tabs{flex-shrink:0}#drawer>.bar{padding:12px 20px;gap:8px}#tabs{gap:4px;padding:0 16px 10px}#tabs button{font-size:13px;padding:7px 10px}#content{min-width:0}#decision .bar{margin-top:14px}#question{font-weight:550;color:#b7defd}#reply{min-height:124px;resize:vertical;margin-bottom:8px}.brief{margin-top:0}.brief p{white-space:pre-wrap;margin-bottom:2px}#dialogue summary{white-space:pre-wrap}#title{min-width:0;overflow-wrap:anywhere}#drawer section pre{max-height:50vh;overflow:auto}#content details pre{white-space:pre-wrap}#content summary{overflow-wrap:anywhere}
 @media(max-width:600px){#drawer>.bar{padding:8px 12px}#title{font-size:17px}#status{order:4}#tabs{padding:0 8px 6px}#tabs button{font-size:12px;padding:5px}#drawer>.bar button{padding:5px 8px}#drawer .bar{gap:6px}}
 [hidden]{display:none!important}#nav{display:flex;gap:5px;flex-wrap:wrap}#nav a{color:#a5b6cc;padding:7px 10px;border-radius:7px;font-weight:550;font-size:14px}#nav a.current{background:#17352e;color:#80ecc2}#nav a:hover{background:#193043;text-decoration:none}
@@ -777,13 +898,21 @@ const server=http.createServer(async(req,res)=>{
    return send(code,{id:row.id})
   }
   if(req.method!=='GET')return send(405,{})
+  if(req.url==='/updates'&&real){
+   res.writeHead(200,{'Content-Type':'text/event-stream','X-Accel-Buffering':'no'})
+   watchers.add(res)
+   res.write('data: {}\n\n')
+   const heartbeat=setInterval(()=>res.write(': ping\n\n'),15000)
+   res.on('close',()=>{clearInterval(heartbeat);watchers.delete(res)})
+   return
+  }
   if(req.url==='/intent')return send(200,rows)
   if(req.url==='/api/snapshot')return send(200,await snapshot())
   if(req.url==='/tasks'){
    const {runs}=await snapshot()
    const analysis=analyses().map(({at,cost,duration,model,status})=>({at,cost,duration,model,status}))
    const summary=id=>runs.find(r=>r.id===id)
-   return send(200,rows.map(row=>({...row,conversation:row.id===phone?conversation():[],analysis:row.id===phone?analysis:[],rule:spec(row.id,row.answer)?.[0]||defs[row.id][0],revision:revision(row),run:summary(row.id+'-delivery'),before:summary(row.id+'-baseline')})))
+   return send(200,rows.map(row=>({...row,live:liveSummary(row.id),conversation:row.id===phone?conversation():[],analysis:row.id===phone?analysis:[],rule:spec(row.id,row.answer)?.[0]||defs[row.id][0],revision:revision(row),run:summary(row.id+'-delivery'),before:summary(row.id+'-baseline')})))
   }
   if(req.url==='/session')return send(200,{nonce,actor:who.actor,role:who.role,batch})
   if(req.url.startsWith('/activity/')){
