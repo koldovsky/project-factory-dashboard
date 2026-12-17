@@ -197,3 +197,9 @@ Layout:
 - `src/web/` UI (Monitor, Gates & review, Cost, Agent trace, Trace chain & holdout)
 - `src/demo/builders.ts` writers for the factories' on-disk formats (tests and demo data)
 - `scripts/` demo data, live-run simulator, screenshots
+
+## License
+
+Factory Control Room is available under the [MIT License](LICENSE). Commercial use is permitted when you retain the copyright and permission notices in copies or substantial portions of the software.
+
+[Project Factory Next](https://github.com/koldovsky/project-factory-next/blob/main/LICENSE) is a separate project governed by the PolyForm Noncommercial License 1.0.0. Third-party dependencies retain their own licenses.
