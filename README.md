@@ -1,5 +1,33 @@
 # Factory Control Room
 
+## Task workspace · Ukrainian / English
+
+With Git and Node.js 24+ (including npm), run from the project folder:
+
+~~~sh
+git clone https://github.com/koldovsky/project-factory-dashboard.git
+cd project-factory-dashboard
+node factory.mjs --claude
+~~~
+
+Open http://127.0.0.1:4317/ and leave the process running. The launcher fetches the pinned [factory](https://github.com/koldovsky/project-factory-next/commit/1997527ad8eb088fe9d2e97367d1ffcd40d61845), installs its locked dependencies and creates a private local run store under .factory-room/. No dashboard build or extra configuration is required for the workspace. Use a clean isolated environment. Code produced by the agent is evaluated locally. Tool results, file contents and owner replies are sensitive. Do not publish the run store.
+
+Use an authenticated native Claude Code CLI for --claude. Three tasks start immediately. A fourth waits for clarification. Each task may use two maker calls at $0.50 each. Requirements analysis is separate, up to ten calls per batch at $0.30 each. These are CLI limits, not an account-level spending guarantee. Use synthetic data.
+
+- Open **Tasks → Events** for responses, tool arguments, outputs, usage and a JSON download after an attempt finishes. Only recorded events are available. Hidden reasoning and system instructions are excluded. **Prompts** shows the factory input.
+- Choose **Review**. Read the current requirement. Reply in the single text field, or paste a replacement specification. The analyst uses recent conversation turns. Review the proposed rule and tests before approving. Only the pending task will run.
+- Repeating the command opens the saved batch. Add --new to create a fresh one. Use --port=4318 for another port. Run one controller per batch.
+- For a no-model rehearsal run node factory.mjs without --claude. It checks prewritten candidates and accepts a supported example such as 0671234567 → +380671234567. It cannot generate agent events.
+- Use npm run test:factory for an integration test in a temporary workspace with no model calls. The first run needs Git and npm access.
+
+### Prompt for Claude Code
+
+> In a new directory clone https://github.com/koldovsky/project-factory-dashboard.git and enter the checkout. Verify Git, Node 24+, npm and Claude Code authentication. Run node factory.mjs --claude in the background. Do not implement the tasks yourself. Open http://127.0.0.1:4317/ once ready, report the working directory and leave the server running. Leave the phone task pending for my decision. Do not stop other processes or approve requirements.
+
+Local mode trusts the machine account. Bind only to loopback. Team mode (--team=/absolute/path/access.json) requires an authenticated reverse proxy that replaces X-Factory-User and X-Factory-Key and forwards the loopback Host. Configure origin (external HTTPS origin), secret (random proxy key, 40+ characters) and users (identity mapped to viewer, author or reviewer). Keep secrets inaccessible to executors. Authors propose and reviewers approve. Protect and export decisions.ndjson separately. Isolate the workers before using non-public data.
+
+## Read-only store monitor
+
 A read-only dashboard for the agentic software factory in
 [koldovsky/project-factory-next](https://github.com/koldovsky/project-factory-next), and for target projects built
 with its predecessor methodology [koldovsky/project-factory](https://github.com/koldovsky/project-factory) (v2).

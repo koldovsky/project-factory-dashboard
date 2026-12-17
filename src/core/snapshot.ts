@@ -173,7 +173,7 @@ export async function buildSnapshot(config: DashboardConfig, now = Date.now()): 
 
 /** What neither factory records today, with the smallest addition that would provide it. */
 export const STATIC_GAPS = [
-  'next: the claude adapter uses `--output-format json`, which returns only the final result: tool calls are not recorded. Smallest addition: `--output-format stream-json --verbose` in src/adapters.mjs, with maxOutputBytes raised (stream output easily exceeds the 1 MiB default, which would turn into a failed run). The dashboard already parses stream-json.',
+  'Claude tool history is available on runs recorded with --record-trace. Older JSON reports contain the final response only.',
   'next: builder.json has no normalized usage block; cost is parsed from raw CLI stdout, Codex output does not name its model. Smallest addition: write {model, tokens, costUsd} next to stdout in runAgent().',
   'next: no downstream outcome (merged / rejected in review / escaped defect) is recorded, so "accepted" means acceptance checks passed, not merged. Smallest addition: an append-only outcomes.jsonl per run id.',
   'v2: review-findings.json does not carry the workflow runId, so findings link to their agent trace only through the `scope` change name.',

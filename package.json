@@ -16,7 +16,9 @@
     "demo:live": "node scripts/simulate-run.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "shots": "node scripts/shots.ts"
+    "shots": "node scripts/shots.ts",
+    "factory": "node factory.mjs",
+    "test:factory": "node --test tests/workspace.test.mjs"
   },
   "dependencies": {
     "react": "19.3.1",
