@@ -65,19 +65,17 @@ It answers three questions from the files the factories already write:
 
 ![Monitor](docs/screenshots/monitor.png)
 
-## Quick start (demo data)
+## Start the read-only monitor
 
-```bash
-pnpm install
-pnpm demo:data      # writes a fictional but format-faithful dataset to .demo/
+Configure your sources as described below, then run the following commands from the checkout.
+
+~~~sh
+pnpm install --frozen-lockfile
 pnpm build
-pnpm start          # http://127.0.0.1:4317, reads .demo/factory-dash.config.json when no config exists
-```
+pnpm start --config factory-dash.config.json
+~~~
 
-`pnpm demo:data` uses a sibling `../project-factory-next` checkout (or `--factory PATH`) so the experiment
-assessment is computed by the factory's own `src/learning.mjs`. To show **Running now** live, run
-`pnpm demo:live` in a second terminal: it simulates a controller that holds `lock.json` with its own pid and walks
-a run through two attempts.
+The server listens on http://127.0.0.1:4317/. Choose a different port with `--port 4318` if a workspace is already running. The monitor requires a configuration. Developer fixtures are opt-in and never selected automatically.
 
 During development `pnpm dev` serves the UI with hot reload on http://127.0.0.1:4318 and the snapshot API in the
 same process.

@@ -59,7 +59,7 @@ export function Monitor({ snapshot, openRun }: { snapshot: Snapshot; openRun: (k
                 </tr>
               ))}
             </tbody></table>
-          ) : <div className="empty">Nothing is running. Start a factory run (or <code>pnpm demo:live</code>) and it appears here within 5 seconds.</div>}
+          ) : <div className="empty">Nothing is running. Start a factory run and it appears here within 5 seconds.</div>}
         </Card>
         <Card title="What failed and why" sub="Latest unaccepted outcomes with the evaluator's own reason (failed case details, blocked dependencies, builder errors)">
           {failures.length ? (
